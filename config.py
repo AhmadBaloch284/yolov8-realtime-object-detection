@@ -35,6 +35,12 @@ BOX_THICKNESS    = 3
 LABEL_FONT_SCALE = 0.8
 LABEL_THICKNESS  = 2
 
+# Zone monitoring (for occupancy / entry counting)
+# Coordinates are (x1, y1, x2, y2) in original frame pixels, not resized display pixels.
+SHOW_ZONE       = True
+ZONE_RECT = (150, 100, 500, 400)   # adjust to fit your test video's area of interest
+ZONE_COLOR      = (0, 200, 255)           # amber, BGR
+
 #  Output 
 SAVE_OUTPUT  = False            
 OUTPUT_PATH  = "output.avi"

@@ -176,8 +176,19 @@ class ObjectDetector:
         self.model = YOLO(config.MODEL_NAME)
         print(f"[Detector] Model ready. {len(self.model.names)} classes available.")
 
+    def _run_postprocessing(self, detections, frame):
+        """Shared correction/filter chain used by both detect() and track()."""
+        detections = _correct_phone_remote_labels(detections, self.model.names)
+        detections = _filter_animals_overlapping_persons(detections)
+        detections = _correct_chair_labels(detections, self.model.names)
+        detections = _correct_laptop_labels(detections, self.model.names)
+        detections = _filter_false_persons(detections, frame)
+        detections = _filter_hand_sized_false_persons(detections)
+        detections = _filter_mouse_as_cell_phone(detections)
+        detections = _filter_split_persons(detections)
+        return detections
+
     def detect(self, frame):
-        
         # Full inference every frame — no caching or frame skipping
         results = self.model(
             frame,
@@ -204,12 +215,36 @@ class ObjectDetector:
                     "confidence": conf,
                 })
 
-        detections = _correct_phone_remote_labels(detections, self.model.names)
-        detections = _filter_animals_overlapping_persons(detections)
-        detections = _correct_chair_labels(detections, self.model.names)
-        detections = _correct_laptop_labels(detections, self.model.names)
-        detections = _filter_false_persons(detections, frame)
-        detections = _filter_hand_sized_false_persons(detections)
-        detections = _filter_mouse_as_cell_phone(detections)
-        detections = _filter_split_persons(detections)
-        return detections
+        return self._run_postprocessing(detections, frame)
+
+    def track(self, frame):
+        # Same as detect(), but persists object identity across frames via ByteTrack
+        results = self.model.track(
+            frame,
+            conf=config.CONFIDENCE_THRESHOLD,
+            iou=config.IOU_THRESHOLD,
+            imgsz=640,
+            device="cpu",
+            persist=True,
+            tracker="bytetrack.yaml",
+            verbose=False,
+        )
+
+        detections = []
+        for result in results:
+            for box in result.boxes:
+                x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                cls = int(box.cls[0])
+                conf = float(box.conf[0])
+                label = self.model.names[cls]
+                track_id = int(box.id[0]) if box.id is not None else None
+
+                detections.append({
+                    "box":        [x1, y1, x2, y2],
+                    "class_id":   cls,
+                    "class_name": label,
+                    "confidence": conf,
+                    "track_id":   track_id,
+                })
+
+        return self._run_postprocessing(detections, frame)

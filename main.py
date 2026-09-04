@@ -6,6 +6,7 @@ import config
 from detector     import ObjectDetector
 from video_source import VideoSource
 from display      import FrameRenderer
+from logger        import TrackLogger
 
 _PROJECT_DIR = Path(__file__).resolve().parent
 
@@ -60,56 +61,73 @@ def main():
     select_input_source()
 
     print("=" * 50)
-    print("  YOLOv8 Real-Time Object Detection")
-    print("  Press Q or ESC to quit | S to toggle save")
+    print("  YOLOv8 Real-Time Object Detection + Tracking")
+    print("  Press Q or ESC to quit | S to toggle video save | L to toggle CSV log")
     print("=" * 50)
 
-    # ── Initialise modules 
+    # -- Initialise modules
     detector = ObjectDetector()    # loads YOLO model once
     renderer = FrameRenderer()     # handles all drawing
+    tlogger  = TrackLogger()       # handles CSV logging
     writer   = None
     saving   = config.SAVE_OUTPUT
+    logging_on = False
 
-    # ── Main loop 
+    # -- Main loop
     with VideoSource() as source:
         while source.is_open():
             # 1. Grab frame from camera / file
             frame = source.read()
             if frame is None:
-                print("[Main] End of source — exiting.")
+                print("[Main] End of source -- exiting.")
                 break
 
-            # 2. Run YOLO inference on the frame
-            detections = detector.detect(frame)
+            # 2. Run YOLO tracking on the frame
+            detections = detector.track(frame)
 
-            # 3. Draw boxes + labels + HUD onto the frame
+            # 3. Draw boxes + labels + trails + zone + HUD onto the frame
             annotated = renderer.draw(frame, detections)
 
-            # 4. Optionally save to file
+            # 4. Optionally save video
             if saving:
                 if writer is None:
                     writer = get_video_writer(source, annotated)
                 writer.write(annotated)
 
-            # 5. Display in window (resize for screen; save/detection stay full size)
+            # 5. Optionally log to CSV (includes zone membership per object)
+            if logging_on:
+                dwell_times = renderer.get_dwell_times()
+                zone_ids_inside = renderer._zone_inside_now
+                tlogger.log_frame(detections, dwell_times, zone_ids_inside)
+
+            # 6. Display in window (resize for screen; save/detection stay full size)
             cv2.imshow(config.WINDOW_TITLE, renderer.resize_for_display(annotated))
 
-            # 6. Required every frame so the window updates and keys are read
+            # 7. Required every frame so the window updates and keys are read
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):   # Q or ESC
                 print("[Main] Quit requested.")
                 break
-            elif key == ord("s"):       # S = toggle save
+            elif key == ord("s"):       # S = toggle video save
                 saving = not saving
                 state  = "ON" if saving else "OFF"
                 print(f"[Main] Save output: {state}")
                 if not saving and writer:
                     writer.release()
                     writer = None
+            elif key == ord("l"):       # L = toggle CSV logging
+                logging_on = not logging_on
+                if logging_on:
+                    tlogger.start()
+                else:
+                    tlogger.stop()
+                print(f"[Main] CSV logging: {'ON' if logging_on else 'OFF'}")
 
-    # ── Cleanup 
+    # -- Cleanup
     if writer:
         writer.release()
+    if logging_on:
+        tlogger.stop()
     cv2.destroyAllWindows()
     print("[Main] Done.")
 

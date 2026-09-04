@@ -7,6 +7,7 @@ from pathlib import Path
 
 import cv2
 from flask import Flask, Response, jsonify, render_template_string, request
+from werkzeug.utils import secure_filename
 
 import config
 from detector import ObjectDetector
@@ -14,6 +15,9 @@ from display import FrameRenderer
 from video_source import VideoSource
 
 _PROJECT_DIR = Path(__file__).resolve().parent
+_UPLOAD_DIR = _PROJECT_DIR / "uploaded_videos"
+_UPLOAD_DIR.mkdir(exist_ok=True)
+_ALLOWED_VIDEO_EXT = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
 _DISPLAY_SIZE = (800, 450)
 _JPEG_QUALITY = 70
 
@@ -25,6 +29,9 @@ _state = {
     "total_frames": 0,
     "fps_samples": [],
     "last_detections": [],
+    "dwell_times": {},
+    "zone_occupancy": 0,
+    "zone_total_entries": 0,
     "lock": threading.Lock(),
 }
 _stream_lock = threading.Lock()
@@ -264,7 +271,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       <div class="field" id="videoFileField">
         <label for="videoFilename">Video filename</label>
-        <input type="text" id="videoFilename" value="Test_Video.mp4">
+        <input type="text" id="videoFilename" value="Test_Video.mp4" readonly>
+        <input type="file" id="videoFileInput" accept=".mp4,.avi,.mov,.mkv,.webm" style="margin-top: 0.5rem; font-size: 0.8rem; color: var(--text-muted); width: 100%;">
+        <div id="uploadStatus" style="font-size: 0.78rem; color: var(--text-muted); margin-top: 0.35rem;"></div>
       </div>
 
       <div class="field">
@@ -299,6 +308,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <span>Average FPS</span>
           <span id="statFps">0.0</span>
         </div>
+        <div class="stat-item">
+          <span>Active Tracks</span>
+          <span id="statTracks">0</span>
+        </div>
+        <div class="stat-item">
+          <span>Zone Occupancy</span>
+          <span id="statZoneOcc">0</span>
+        </div>
+        <div class="stat-item">
+          <span>Zone Total Entries</span>
+          <span id="statZoneEntries">0</span>
+        </div>
       </div>
     </aside>
 
@@ -330,6 +351,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </tbody>
         </table>
       </div>
+
+      <div class="table-card">
+        <h2>Live tracked objects</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Track ID</th>
+              <th>Class</th>
+              <th>Confidence</th>
+              <th>Dwell Time</th>
+            </tr>
+          </thead>
+          <tbody id="trackTable">
+            <tr class="empty-row"><td colspan="4">No active tracks yet</td></tr>
+          </tbody>
+        </table>
+      </div>
     </main>
   </div>
 
@@ -342,9 +380,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const videoPlaceholder = document.getElementById('videoPlaceholder');
     const errorToast = document.getElementById('errorToast');
     const videoFileField = document.getElementById('videoFileField');
+    const videoFileInput = document.getElementById('videoFileInput');
+    const videoFilenameField = document.getElementById('videoFilename');
+    const uploadStatus = document.getElementById('uploadStatus');
     const statFrames = document.getElementById('statFrames');
     const statFps = document.getElementById('statFps');
+    const statTracks = document.getElementById('statTracks');
+    const statZoneOcc = document.getElementById('statZoneOcc');
+    const statZoneEntries = document.getElementById('statZoneEntries');
     const detectionTable = document.getElementById('detectionTable');
+    const trackTable = document.getElementById('trackTable');
 
     let statsInterval = null;
     let detectionActive = false;
@@ -459,14 +504,35 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       detectionTable.innerHTML = rows;
     }
 
+    function updateTrackTable(detections) {
+      const tracked = (detections || []).filter((d) => d.track_id !== null && d.track_id !== undefined);
+      if (tracked.length === 0) {
+        trackTable.innerHTML =
+          '<tr class="empty-row"><td colspan="4">No active tracks yet</td></tr>';
+        return;
+      }
+      const rows = tracked
+        .sort((a, b) => a.track_id - b.track_id)
+        .map(
+          (d) =>
+            `<tr><td>ID ${d.track_id}</td><td>${d.class_name}</td><td>${d.confidence.toFixed(3)}</td><td>${d.dwell_seconds.toFixed(1)}s</td></tr>`
+        )
+        .join('');
+      trackTable.innerHTML = rows;
+    }
+
     async function fetchStats() {
       try {
         const res = await fetch('/stats');
         const data = await res.json();
         statFrames.textContent = data.total_frames;
         statFps.textContent = data.fps.toFixed(1);
+        statTracks.textContent = data.active_tracks || 0;
+        statZoneOcc.textContent = data.zone_occupancy || 0;
+        statZoneEntries.textContent = data.zone_total_entries || 0;
         updateChartFromDetections(data.detections || []);
         updateTable(data.detections || []);
+        updateTrackTable(data.detections || []);
       } catch (e) {
         console.warn('Stats fetch failed', e);
       }
@@ -484,6 +550,31 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         statsInterval = null;
       }
     }
+
+    videoFileInput.addEventListener('change', async () => {
+      const file = videoFileInput.files[0];
+      if (!file) return;
+      hideError();
+      uploadStatus.textContent = `Uploading ${file.name}...`;
+
+      const formData = new FormData();
+      formData.append('video', file);
+
+      try {
+        const res = await fetch('/upload_video', { method: 'POST', body: formData });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          uploadStatus.textContent = '';
+          showError(data.error || 'Upload failed');
+          return;
+        }
+        videoFilenameField.value = data.filename;
+        uploadStatus.textContent = `Uploaded: ${data.filename} (ready to use)`;
+      } catch (e) {
+        uploadStatus.textContent = '';
+        showError('Upload failed: ' + e.message);
+      }
+    });
 
     document.getElementById('btnStart').addEventListener('click', async () => {
       hideError();
@@ -533,6 +624,9 @@ def _resolve_video_path(filename):
     project_path = _PROJECT_DIR / filename
     if project_path.is_file():
         return str(project_path)
+    upload_path = _UPLOAD_DIR / filename
+    if upload_path.is_file():
+        return str(upload_path)
     return None
 
 
@@ -556,11 +650,36 @@ def _reset_stats():
         _state["total_frames"] = 0
         _state["fps_samples"] = []
         _state["last_detections"] = []
+        _state["dwell_times"] = {}
+        _state["zone_occupancy"] = 0
+        _state["zone_total_entries"] = 0
 
 
 @app.route("/")
 def index():
     return render_template_string(HTML_TEMPLATE)
+
+
+@app.route("/upload_video", methods=["POST"])
+def upload_video_route():
+    if "video" not in request.files:
+        return jsonify({"success": False, "error": "No file received"}), 400
+
+    file = request.files["video"]
+    if not file.filename:
+        return jsonify({"success": False, "error": "No file selected"}), 400
+
+    filename = secure_filename(file.filename)
+    ext = Path(filename).suffix.lower()
+    if ext not in _ALLOWED_VIDEO_EXT:
+        return jsonify({
+            "success": False,
+            "error": f"Unsupported file type '{ext}'. Allowed: {', '.join(sorted(_ALLOWED_VIDEO_EXT))}",
+        }), 400
+
+    save_path = _UPLOAD_DIR / filename
+    file.save(str(save_path))
+    return jsonify({"success": True, "filename": filename})
 
 
 @app.route("/settings", methods=["POST"])
@@ -601,12 +720,26 @@ def stats_route():
         detections = list(_state["last_detections"])
         total_frames = _state["total_frames"]
         fps_samples = list(_state["fps_samples"])
+        dwell_times = dict(_state["dwell_times"])
+        zone_occupancy = _state["zone_occupancy"]
+        zone_total_entries = _state["zone_total_entries"]
     fps = sum(fps_samples) / len(fps_samples) if fps_samples else 0.0
+    active_track_ids = {
+        d.get("track_id") for d in detections if d.get("track_id") is not None
+    }
     return jsonify({
         "fps": fps,
         "total_frames": total_frames,
+        "active_tracks": len(active_track_ids),
+        "zone_occupancy": zone_occupancy,
+        "zone_total_entries": zone_total_entries,
         "detections": [
-            {"class_name": d["class_name"], "confidence": d["confidence"]}
+            {
+                "class_name": d["class_name"],
+                "confidence": d["confidence"],
+                "track_id": d.get("track_id"),
+                "dwell_seconds": dwell_times.get(d.get("track_id"), 0.0),
+            }
             for d in detections
         ],
     })
@@ -632,7 +765,7 @@ def _generate_frames():
                         _state["running"] = False
                     break
 
-                detections = detector.detect(frame)
+                detections = detector.track(frame)
                 annotated = renderer.draw(frame.copy(), detections)
                 display_frame = cv2.resize(annotated, _DISPLAY_SIZE)
                 ok, jpeg = cv2.imencode(
@@ -643,8 +776,14 @@ def _generate_frames():
                 if not ok:
                     continue
 
+                dwell_times = renderer.get_dwell_times()
+                zone_occupancy, zone_total_entries = renderer.get_zone_stats()
+
                 with _state["lock"]:
                     _state["last_detections"] = detections
+                    _state["dwell_times"] = dwell_times
+                    _state["zone_occupancy"] = zone_occupancy
+                    _state["zone_total_entries"] = zone_total_entries
                     _state["total_frames"] += 1
                     _state["fps_samples"].append(renderer.fps)
 
